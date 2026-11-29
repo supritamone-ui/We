@@ -78,7 +78,12 @@ function loadOrCreateVapidKeys(): VapidKeys {
     console.error('Failed to read VAPID keys:', err);
   }
   const generated = webpush.generateVAPIDKeys();
-  fs.writeFileSync(VAPID_FILE, JSON.stringify(generated, null, 2), 'utf-8');
+  try {
+    ensureDataDir();
+    fs.writeFileSync(VAPID_FILE, JSON.stringify(generated, null, 2), 'utf-8');
+  } catch (err) {
+    console.error('Failed to persist VAPID keys:', err);
+  }
   return generated;
 }
 
@@ -543,6 +548,24 @@ app.delete('/api/rooms/:roomId/messages', (req, res) => {
   broadcastToRoom(roomId, { type: 'room:cleared' });
   res.json({ ok: true });
 });
+
+app.use(
+  '/api',
+  (
+    err: unknown,
+    _req: express.Request,
+    res: express.Response,
+    _next: express.NextFunction
+  ) => {
+    const status =
+      typeof (err as { status?: number })?.status === 'number'
+        ? (err as { status: number }).status
+        : 500;
+    const message =
+      err instanceof Error && err.message ? err.message : 'Unexpected server error.';
+    res.status(status).json({ error: message });
+  }
+);
 
 async function startServer(): Promise<void> {
   const httpServer = http.createServer(app);

@@ -21,7 +21,12 @@ import {
   getOrCreateClientId,
   normalizeSpaceName,
 } from '../lib/crypto';
-import { joinRoomViaWebSocket, ProxyAuthError, safeFetchJson } from '../lib/api';
+import {
+  extractErrorMessage,
+  joinRoomViaWebSocket,
+  ProxyAuthError,
+  safeFetchJson,
+} from '../lib/api';
 import {
   buildMeetingInviteUrl,
   clearSavedLastSession,
@@ -130,7 +135,7 @@ export const VaultEntry: React.FC<VaultEntryProps> = ({
           const suffix = Math.floor(100 + Math.random() * 900);
           setSuggestedAvailableName(`${normalized}-${suffix}`);
         }
-        throw new Error(result.data.error || 'Could not open this private space.');
+        throw new Error(extractErrorMessage(result.data, 'Could not open this private space.'));
       }
 
       if (window.location.hash || window.location.search) {
@@ -152,7 +157,7 @@ export const VaultEntry: React.FC<VaultEntryProps> = ({
 
       onEnterSpace(session, result.data.messages || [], Boolean(result.data.isNew));
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Unable to unlock space.');
+      setErrorMsg(extractErrorMessage(err, 'Unable to unlock space.'));
     } finally {
       setIsSubmitting(false);
     }

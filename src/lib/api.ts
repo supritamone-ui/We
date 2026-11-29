@@ -10,6 +10,57 @@ export class ProxyAuthError extends Error {
   }
 }
 
+export function extractErrorMessage(
+  value: unknown,
+  fallback = 'Something went wrong. Please try again.'
+): string {
+  const seen = new Set<unknown>();
+
+  const unwrap = (v: unknown, depth = 0): string | null => {
+    if (depth > 5 || v === null || v === undefined) return null;
+    if (typeof v === 'string') {
+      const trimmed = v.trim();
+      if (!trimmed || trimmed === '[object Object]') return null;
+      return trimmed;
+    }
+    if (typeof v === 'number' || typeof v === 'boolean') {
+      return String(v);
+    }
+    if (v instanceof Error) {
+      return unwrap(v.message, depth + 1);
+    }
+    if (typeof v === 'object') {
+      if (seen.has(v)) return null;
+      seen.add(v);
+      const record = v as Record<string, unknown>;
+      for (const key of [
+        'error',
+        'message',
+        'detail',
+        'error_description',
+        'reason',
+        'statusText',
+      ]) {
+        if (key in record) {
+          const found = unwrap(record[key], depth + 1);
+          if (found) return found;
+        }
+      }
+      try {
+        const serialized = JSON.stringify(v);
+        if (serialized && serialized !== '{}' && serialized !== '[]') {
+          return serialized.length > 220 ? `${serialized.slice(0, 220)}...` : serialized;
+        }
+      } catch {
+        // Ignore circular/unserializable objects
+      }
+    }
+    return null;
+  };
+
+  return unwrap(value) || fallback;
+}
+
 export async function safeFetchJson<T>(
   input: RequestInfo | URL,
   init: RequestInit = {},
@@ -49,14 +100,45 @@ export async function safeFetchJson<T>(
         );
       }
 
-      const parsed = (rawText ? JSON.parse(rawText) : {}) as T;
+      let parsed: unknown = {};
+      if (rawText) {
+        try {
+          parsed = JSON.parse(rawText);
+        } catch {
+          if (response.status === 401 || response.status === 403) {
+            throw new ProxyAuthError(response.status);
+          }
+          if (attempt < retries) {
+            await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+            continue;
+          }
+          throw new Error(
+            `Unexpected server response (HTTP ${response.status}). Please refresh and try again.`
+          );
+        }
+      }
+
+      // Upstream proxy / IAP / Cloud Run JSON auth errors (our server never returns 401,
+      // and always returns string { error: "..." } on application-level 403).
+      const parsedRecord =
+        parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+      const hasAppStringError = Boolean(parsedRecord && typeof parsedRecord.error === 'string');
+
+      if (response.status === 401 || (response.status === 403 && !hasAppStringError)) {
+        const proxyMsg = extractErrorMessage(parsed, '');
+        throw new ProxyAuthError(response.status, proxyMsg || undefined);
+      }
+
       return {
         status: response.status,
         ok: response.ok,
-        data: parsed,
+        data: parsed as T,
       };
     } catch (err) {
-      lastError = err instanceof Error ? err : new Error('Network request failed.');
+      lastError =
+        err instanceof Error
+          ? err
+          : new Error(extractErrorMessage(err, 'Network request failed.'));
       if (err instanceof ProxyAuthError) {
         throw err;
       }

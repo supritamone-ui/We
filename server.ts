@@ -1,47 +1,13 @@
 import express from 'express';
 import http from 'http';
-import fs from 'fs';
 import path from 'path';
-import { createRequire } from 'module';
-import type * as WebPushType from 'web-push';
 import { WebSocketServer, WebSocket } from 'ws';
-
-const require = createRequire(import.meta.url);
-const webpush = require('web-push') as typeof WebPushType;
-
-interface EncryptedMessageEnvelope {
-  id: string;
-  iv: string;
-  ciphertext: string;
-  timestamp: number;
-  expiresAt: number | null;
-  senderClientId?: string;
-  receiptStatus?: 'sent' | 'delivered' | 'read';
-  deletedForEveryone?: boolean;
-  deletedByClientId?: string;
-}
-
-interface StoredPushSubscription {
-  clientId: string;
-  subscription: WebPushType.PushSubscription;
-}
-
-interface StoredRoom {
-  roomId: string;
-  gateHash: string;
-  createdAt: number;
-  messages: EncryptedMessageEnvelope[];
-  pushSubscriptions?: StoredPushSubscription[];
-}
-
-interface VaultDatabase {
-  rooms: Record<string, StoredRoom>;
-}
-
-interface VapidKeys {
-  publicKey: string;
-  privateKey: string;
-}
+import {
+  createVaultExpressApp,
+  type EncryptedMessageEnvelope,
+  type StoredRoom,
+  VaultStore,
+} from './server/vaultApp.ts';
 
 interface SubscribedClient {
   ws: WebSocket;
@@ -50,99 +16,10 @@ interface SubscribedClient {
 }
 
 const PORT = Number(process.env.PORT) || 3000;
-const DATA_DIR = path.resolve(process.cwd(), '.data');
-const DATA_FILE = path.join(DATA_DIR, 'vaults.json');
-const VAPID_FILE = path.join(DATA_DIR, 'vapid.json');
 const MAX_MESSAGES_PER_ROOM = 500;
 
-let db: VaultDatabase = { rooms: {} };
-let vapidKeys: VapidKeys;
-let writeTimer: ReturnType<typeof setTimeout> | null = null;
-
-function ensureDataDir(): void {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-  }
-}
-
-function loadOrCreateVapidKeys(): VapidKeys {
-  ensureDataDir();
-  try {
-    if (fs.existsSync(VAPID_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(VAPID_FILE, 'utf-8')) as VapidKeys;
-      if (parsed.publicKey && parsed.privateKey) {
-        return parsed;
-      }
-    }
-  } catch (err) {
-    console.error('Failed to read VAPID keys:', err);
-  }
-  const generated = webpush.generateVAPIDKeys();
-  try {
-    ensureDataDir();
-    fs.writeFileSync(VAPID_FILE, JSON.stringify(generated, null, 2), 'utf-8');
-  } catch (err) {
-    console.error('Failed to persist VAPID keys:', err);
-  }
-  return generated;
-}
-
-function loadDatabase(): void {
-  try {
-    ensureDataDir();
-    if (fs.existsSync(DATA_FILE)) {
-      const raw = fs.readFileSync(DATA_FILE, 'utf-8');
-      const parsed = JSON.parse(raw) as VaultDatabase;
-      if (parsed && typeof parsed === 'object' && parsed.rooms) {
-        db = parsed;
-      }
-    }
-  } catch (err) {
-    console.error('Failed to load encrypted vault store:', err);
-    db = { rooms: {} };
-  }
-}
-
-function scheduleSave(): void {
-  if (writeTimer) return;
-  writeTimer = setTimeout(() => {
-    writeTimer = null;
-    try {
-      ensureDataDir();
-      const tempFile = `${DATA_FILE}.tmp`;
-      fs.writeFileSync(tempFile, JSON.stringify(db), 'utf-8');
-      fs.renameSync(tempFile, DATA_FILE);
-    } catch (err) {
-      console.error('Failed to persist encrypted vault store:', err);
-    }
-  }, 200);
-}
-
-function pruneRoomExpiredMessages(room: StoredRoom): string[] {
-  const now = Date.now();
-  const expiredIds: string[] = [];
-  const kept: EncryptedMessageEnvelope[] = [];
-  for (const msg of room.messages) {
-    if (msg.expiresAt !== null && msg.expiresAt <= now) {
-      expiredIds.push(msg.id);
-    } else {
-      kept.push(msg);
-    }
-  }
-  if (expiredIds.length > 0) {
-    room.messages = kept;
-    scheduleSave();
-  }
-  return expiredIds;
-}
-
-loadDatabase();
-vapidKeys = loadOrCreateVapidKeys();
-webpush.setVapidDetails('mailto:alerts@veil.local', vapidKeys.publicKey, vapidKeys.privateKey);
-
-const app = express();
-app.set('trust proxy', true);
-app.use(express.json({ limit: '25mb' }));
+const store = new VaultStore();
+void store.ensureVapidReady();
 
 const roomSubscribers = new Map<string, Set<SubscribedClient>>();
 
@@ -156,6 +33,12 @@ function broadcastToRoom(roomId: string, payload: unknown, excludeClientId?: str
       sub.ws.send(serialized);
     }
   }
+}
+
+function hasWsOnlinePartner(roomId: string, excludeClientId?: string): boolean {
+  return Array.from(roomSubscribers.get(roomId) || []).some(
+    (s) => s.clientId !== excludeClientId && s.ws.readyState === WebSocket.OPEN
+  );
 }
 
 function broadcastPresence(roomId: string): void {
@@ -185,387 +68,20 @@ function broadcastPresence(roomId: string): void {
   }
 }
 
-async function sendHighPriorityPushToPartners(
-  room: StoredRoom,
-  senderClientId?: string
-): Promise<void> {
-  const subs = room.pushSubscriptions;
-  if (!subs || subs.length === 0) return;
-
-  // Discreet zero-leakage alert payload (no plaintext, no sender name, no space name)
-  const payload = JSON.stringify({
-    title: 'Veil',
-    body: 'New encrypted activity · Open & unlock to view',
-    tag: 'veil-private-alert',
-  });
-
-  const staleEndpoints = new Set<string>();
-
-  await Promise.all(
-    subs.map(async (entry) => {
-      if (senderClientId && entry.clientId === senderClientId) return;
-      try {
-        await webpush.sendNotification(entry.subscription, payload, {
-          urgency: 'high',
-          TTL: 86400,
-        });
-      } catch (err: unknown) {
-        const statusCode = (err as { statusCode?: number }).statusCode;
-        if (statusCode === 404 || statusCode === 410) {
-          staleEndpoints.add(entry.subscription.endpoint);
-        }
-      }
-    })
-  );
-
-  if (staleEndpoints.size > 0 && room.pushSubscriptions) {
-    room.pushSubscriptions = room.pushSubscriptions.filter(
-      (s) => !staleEndpoints.has(s.subscription.endpoint)
-    );
-    scheduleSave();
-  }
-}
+const app = createVaultExpressApp(store, {
+  hasOnlinePartner: hasWsOnlinePartner,
+  broadcastToRoom,
+});
 
 setInterval(() => {
-  for (const [roomId, room] of Object.entries(db.rooms)) {
-    const expiredIds = pruneRoomExpiredMessages(room);
+  for (const [roomId, room] of Object.entries(store.getAllLocalRooms())) {
+    const expiredIds = store.pruneRoomExpiredMessages(room);
     if (expiredIds.length > 0) {
+      void store.saveRoom(room);
       broadcastToRoom(roomId, { type: 'messages:expired', messageIds: expiredIds });
     }
   }
 }, 5000);
-
-// Health check
-app.get('/api/health', (_req, res) => {
-  res.json({ ok: true });
-});
-
-// Exact Device IP & Server-Observed Network Location Headers
-app.get('/api/device-info', (req, res) => {
-  const forwarded = req.headers['x-forwarded-for'];
-  const forwardedStr = Array.isArray(forwarded) ? forwarded[0] : forwarded;
-  const rawIp =
-    (forwardedStr ? forwardedStr.split(',')[0].trim() : null) ||
-    (typeof req.headers['x-real-ip'] === 'string' ? req.headers['x-real-ip'] : null) ||
-    req.ip ||
-    req.socket.remoteAddress ||
-    'Unknown';
-  const cleanIp = rawIp.replace(/^::ffff:/, '');
-
-  const city =
-    (req.headers['x-appengine-city'] as string | undefined) ||
-    (req.headers['cf-ipcity'] as string | undefined) ||
-    null;
-  const region = (req.headers['x-appengine-region'] as string | undefined) || null;
-  const country =
-    (req.headers['x-appengine-country'] as string | undefined) ||
-    (req.headers['cf-ipcountry'] as string | undefined) ||
-    null;
-
-  res.json({
-    ip: cleanIp,
-    city,
-    region,
-    country,
-    userAgent: req.headers['user-agent'] || 'Unknown',
-    serverTime: Date.now(),
-  });
-});
-
-// Web Push VAPID public key
-app.get('/api/push/vapid-public-key', (_req, res) => {
-  res.json({ publicKey: vapidKeys.publicKey });
-});
-
-// Subscribe device for high-priority background/closed-browser push alerts
-app.post('/api/rooms/:roomId/push-subscribe', (req, res) => {
-  const { roomId } = req.params;
-  const gateHash = req.header('x-gate-hash');
-  const room = db.rooms[roomId];
-
-  if (!room) {
-    res.status(404).json({ error: 'Private space not found.' });
-    return;
-  }
-  if (!gateHash || room.gateHash !== gateHash) {
-    res.status(403).json({ error: 'Unauthorized space access.' });
-    return;
-  }
-
-  const { clientId, subscription } = req.body as {
-    clientId?: string;
-    subscription?: WebPushType.PushSubscription;
-  };
-
-  if (!clientId || !subscription || !subscription.endpoint) {
-    res.status(400).json({ error: 'Invalid push subscription.' });
-    return;
-  }
-
-  if (!room.pushSubscriptions) {
-    room.pushSubscriptions = [];
-  }
-
-  room.pushSubscriptions = room.pushSubscriptions.filter(
-    (s) => s.subscription.endpoint !== subscription.endpoint && s.clientId !== clientId
-  );
-  room.pushSubscriptions.push({ clientId, subscription });
-  scheduleSave();
-  res.json({ ok: true });
-});
-
-app.delete('/api/rooms/:roomId/push-subscribe', (req, res) => {
-  const { roomId } = req.params;
-  const gateHash = req.header('x-gate-hash');
-  const clientId = req.header('x-client-id');
-  const room = db.rooms[roomId];
-
-  if (!room) {
-    res.status(404).json({ error: 'Private space not found.' });
-    return;
-  }
-  if (!gateHash || room.gateHash !== gateHash) {
-    res.status(403).json({ error: 'Unauthorized space access.' });
-    return;
-  }
-
-  if (room.pushSubscriptions && clientId) {
-    room.pushSubscriptions = room.pushSubscriptions.filter((s) => s.clientId !== clientId);
-    scheduleSave();
-  }
-  res.json({ ok: true });
-});
-
-// Create or verify/join an encrypted space
-app.post('/api/rooms/join', (req, res) => {
-  const { roomId, gateHash, mode } = req.body as {
-    roomId?: string;
-    gateHash?: string;
-    mode?: 'create' | 'join' | 'auto';
-  };
-
-  if (
-    !roomId ||
-    !gateHash ||
-    typeof roomId !== 'string' ||
-    typeof gateHash !== 'string' ||
-    !/^[a-f0-9]{64}$/.test(roomId) ||
-    !/^[a-f0-9]{64}$/.test(gateHash)
-  ) {
-    res.status(400).json({ error: 'Invalid encrypted space identifier or passphrase hash.' });
-    return;
-  }
-
-  const existing = db.rooms[roomId];
-  if (!existing) {
-    if (mode === 'join') {
-      res.status(404).json({
-        error: 'No private space found with that unique name. Switch to Create Space to start it.',
-      });
-      return;
-    }
-    const created: StoredRoom = {
-      roomId,
-      gateHash,
-      createdAt: Date.now(),
-      messages: [],
-      pushSubscriptions: [],
-    };
-    db.rooms[roomId] = created;
-    scheduleSave();
-    res.json({ ok: true, isNew: true, messages: [] });
-    return;
-  }
-
-  if (existing.gateHash !== gateHash) {
-    if (mode === 'create') {
-      res.status(409).json({
-        code: 'SPACE_NAME_TAKEN',
-        error:
-          'This unique space name is already registered with a different passphrase. Choose a new unique name or switch to Join Partner.',
-      });
-      return;
-    }
-    res.status(403).json({
-      error: 'Incorrect secret passphrase for this unique space name.',
-    });
-    return;
-  }
-
-  pruneRoomExpiredMessages(existing);
-  res.json({ ok: true, isNew: false, messages: existing.messages });
-});
-
-// Fetch latest encrypted envelopes
-app.get('/api/rooms/:roomId/messages', (req, res) => {
-  const { roomId } = req.params;
-  const gateHash = req.header('x-gate-hash');
-  const room = db.rooms[roomId];
-  if (!room) {
-    res.status(404).json({ error: 'Private space not found.' });
-    return;
-  }
-  if (!gateHash || room.gateHash !== gateHash) {
-    res.status(403).json({ error: 'Unauthorized space access.' });
-    return;
-  }
-  pruneRoomExpiredMessages(room);
-  res.json({ ok: true, messages: room.messages });
-});
-
-// Post an encrypted message envelope
-app.post('/api/rooms/:roomId/messages', (req, res) => {
-  const { roomId } = req.params;
-  const gateHash = req.header('x-gate-hash');
-  const senderClientId = req.header('x-client-id') || undefined;
-  const room = db.rooms[roomId];
-
-  if (!room) {
-    res.status(404).json({ error: 'Private space not found.' });
-    return;
-  }
-  if (!gateHash || room.gateHash !== gateHash) {
-    res.status(403).json({ error: 'Unauthorized space access.' });
-    return;
-  }
-
-  const body = req.body as Partial<EncryptedMessageEnvelope>;
-  if (
-    !body ||
-    typeof body.id !== 'string' ||
-    typeof body.iv !== 'string' ||
-    typeof body.ciphertext !== 'string' ||
-    typeof body.timestamp !== 'number'
-  ) {
-    res.status(400).json({ error: 'Malformed encrypted envelope.' });
-    return;
-  }
-
-  if (room.messages.some((m) => m.id === body.id)) {
-    res.json({ ok: true, duplicate: true });
-    return;
-  }
-
-  const hasOnlinePartner = Array.from(roomSubscribers.get(roomId) || []).some(
-    (s) => s.clientId !== senderClientId && s.ws.readyState === WebSocket.OPEN
-  );
-
-  const envelope: EncryptedMessageEnvelope = {
-    id: body.id,
-    iv: body.iv,
-    ciphertext: body.ciphertext,
-    timestamp: body.timestamp,
-    expiresAt: typeof body.expiresAt === 'number' ? body.expiresAt : null,
-    senderClientId,
-    receiptStatus: hasOnlinePartner ? 'delivered' : 'sent',
-  };
-
-  room.messages.push(envelope);
-  if (room.messages.length > MAX_MESSAGES_PER_ROOM) {
-    room.messages = room.messages.slice(-MAX_MESSAGES_PER_ROOM);
-  }
-  scheduleSave();
-
-  broadcastToRoom(roomId, { type: 'message:created', message: envelope });
-  sendHighPriorityPushToPartners(room, senderClientId).catch(() => undefined);
-
-  res.json({ ok: true, message: envelope });
-});
-
-// Soft-delete a message for everyone (wipes server ciphertext, preserves tombstone)
-app.post('/api/rooms/:roomId/messages/:messageId/soft-delete', (req, res) => {
-  const { roomId, messageId } = req.params;
-  const gateHash = req.header('x-gate-hash');
-  const clientId = req.header('x-client-id') || 'unknown';
-  const room = db.rooms[roomId];
-
-  if (!room) {
-    res.status(404).json({ error: 'Private space not found.' });
-    return;
-  }
-  if (!gateHash || room.gateHash !== gateHash) {
-    res.status(403).json({ error: 'Unauthorized space access.' });
-    return;
-  }
-
-  const target = room.messages.find((m) => m.id === messageId);
-  if (target) {
-    target.deletedForEveryone = true;
-    target.deletedByClientId = clientId;
-    target.iv = '';
-    target.ciphertext = '';
-    scheduleSave();
-    broadcastToRoom(roomId, {
-      type: 'message:soft-deleted',
-      messageId,
-      deletedByClientId: clientId,
-    });
-  }
-  res.json({ ok: true });
-});
-
-// Hard delete a message
-app.delete('/api/rooms/:roomId/messages/:messageId', (req, res) => {
-  const { roomId, messageId } = req.params;
-  const gateHash = req.header('x-gate-hash');
-  const room = db.rooms[roomId];
-
-  if (!room) {
-    res.status(404).json({ error: 'Private space not found.' });
-    return;
-  }
-  if (!gateHash || room.gateHash !== gateHash) {
-    res.status(403).json({ error: 'Unauthorized space access.' });
-    return;
-  }
-
-  const beforeLen = room.messages.length;
-  room.messages = room.messages.filter((m) => m.id !== messageId);
-  if (room.messages.length !== beforeLen) {
-    scheduleSave();
-    broadcastToRoom(roomId, { type: 'message:deleted', messageId });
-  }
-  res.json({ ok: true });
-});
-
-// Clear all encrypted messages in the space
-app.delete('/api/rooms/:roomId/messages', (req, res) => {
-  const { roomId } = req.params;
-  const gateHash = req.header('x-gate-hash');
-  const room = db.rooms[roomId];
-
-  if (!room) {
-    res.status(404).json({ error: 'Private space not found.' });
-    return;
-  }
-  if (!gateHash || room.gateHash !== gateHash) {
-    res.status(403).json({ error: 'Unauthorized space access.' });
-    return;
-  }
-
-  room.messages = [];
-  scheduleSave();
-  broadcastToRoom(roomId, { type: 'room:cleared' });
-  res.json({ ok: true });
-});
-
-app.use(
-  '/api',
-  (
-    err: unknown,
-    _req: express.Request,
-    res: express.Response,
-    _next: express.NextFunction
-  ) => {
-    const status =
-      typeof (err as { status?: number })?.status === 'number'
-        ? (err as { status: number }).status
-        : 500;
-    const message =
-      err instanceof Error && err.message ? err.message : 'Unexpected server error.';
-    res.status(status).json({ error: message });
-  }
-);
 
 async function startServer(): Promise<void> {
   const httpServer = http.createServer(app);
@@ -578,7 +94,7 @@ async function startServer(): Promise<void> {
   wss.on('connection', (ws) => {
     let activeSub: SubscribedClient | null = null;
 
-    ws.on('message', (raw) => {
+    ws.on('message', async (raw) => {
       try {
         const data = JSON.parse(raw.toString()) as {
           type?: string;
@@ -615,7 +131,7 @@ async function startServer(): Promise<void> {
             return;
           }
 
-          const existing = db.rooms[roomId];
+          const existing = await store.getRoom(roomId);
           if (!existing) {
             if (mode === 'join') {
               ws.send(
@@ -637,8 +153,7 @@ async function startServer(): Promise<void> {
               messages: [],
               pushSubscriptions: [],
             };
-            db.rooms[roomId] = created;
-            scheduleSave();
+            await store.saveRoom(created);
             ws.send(
               JSON.stringify({
                 type: 'room:join:result',
@@ -678,7 +193,10 @@ async function startServer(): Promise<void> {
             return;
           }
 
-          pruneRoomExpiredMessages(existing);
+          const expiredIds = store.pruneRoomExpiredMessages(existing);
+          if (expiredIds.length > 0) {
+            await store.saveRoom(existing);
+          }
           ws.send(
             JSON.stringify({
               type: 'room:join:result',
@@ -694,7 +212,7 @@ async function startServer(): Promise<void> {
         if (data.type === 'room:subscribe') {
           const { roomId, gateHash, clientId } = data;
           if (!roomId || !gateHash || !clientId) return;
-          const room = db.rooms[roomId];
+          const room = await store.getRoom(roomId);
           if (!room || room.gateHash !== gateHash) {
             ws.send(
               JSON.stringify({
@@ -717,9 +235,8 @@ async function startServer(): Promise<void> {
           }
           roomSubscribers.get(roomId)!.add(activeSub);
 
-          pruneRoomExpiredMessages(room);
+          let modified = store.pruneRoomExpiredMessages(room).length > 0;
 
-          // Automatically upgrade any 'sent' partner messages to 'delivered' on connect
           const newlyDeliveredIds: string[] = [];
           for (const msg of room.messages) {
             if (
@@ -729,10 +246,13 @@ async function startServer(): Promise<void> {
             ) {
               msg.receiptStatus = 'delivered';
               newlyDeliveredIds.push(msg.id);
+              modified = true;
             }
           }
+          if (modified) {
+            await store.saveRoom(room);
+          }
           if (newlyDeliveredIds.length > 0) {
-            scheduleSave();
             broadcastToRoom(
               roomId,
               { type: 'receipt:updated', messageIds: newlyDeliveredIds, status: 'delivered' },
@@ -751,7 +271,7 @@ async function startServer(): Promise<void> {
         }
 
         if (!activeSub) return;
-        const room = db.rooms[activeSub.roomId];
+        const room = await store.getRoom(activeSub.roomId);
         if (!room) return;
 
         if (data.type === 'typing') {
@@ -781,7 +301,7 @@ async function startServer(): Promise<void> {
             }
           }
           if (updatedIds.length > 0) {
-            scheduleSave();
+            await store.saveRoom(room);
             broadcastToRoom(activeSub.roomId, {
               type: 'receipt:updated',
               messageIds: updatedIds,
@@ -805,7 +325,7 @@ async function startServer(): Promise<void> {
             }
           }
           if (updatedIds.length > 0) {
-            scheduleSave();
+            await store.saveRoom(room);
             broadcastToRoom(activeSub.roomId, {
               type: 'receipt:updated',
               messageIds: updatedIds,
@@ -826,9 +346,9 @@ async function startServer(): Promise<void> {
             return;
           }
           if (!room.messages.some((m) => m.id === msg.id)) {
-            const hasOnlinePartner = Array.from(
-              roomSubscribers.get(activeSub.roomId) || []
-            ).some((s) => s.clientId !== activeSub!.clientId && s.ws.readyState === WebSocket.OPEN);
+            const hasOnlinePartner =
+              hasWsOnlinePartner(activeSub.roomId, activeSub.clientId) ||
+              store.hasHttpOnlinePartner(activeSub.roomId, activeSub.clientId);
 
             const envelope: EncryptedMessageEnvelope = {
               id: msg.id,
@@ -843,9 +363,9 @@ async function startServer(): Promise<void> {
             if (room.messages.length > MAX_MESSAGES_PER_ROOM) {
               room.messages = room.messages.slice(-MAX_MESSAGES_PER_ROOM);
             }
-            scheduleSave();
+            await store.saveRoom(room);
             broadcastToRoom(activeSub.roomId, { type: 'message:created', message: envelope });
-            sendHighPriorityPushToPartners(room, activeSub.clientId).catch(() => undefined);
+            store.sendHighPriorityPushToPartners(room, activeSub.clientId).catch(() => undefined);
           }
           return;
         }
@@ -854,7 +374,7 @@ async function startServer(): Promise<void> {
           const before = room.messages.length;
           room.messages = room.messages.filter((m) => m.id !== data.messageId);
           if (room.messages.length !== before) {
-            scheduleSave();
+            await store.saveRoom(room);
             broadcastToRoom(activeSub.roomId, {
               type: 'message:deleted',
               messageId: data.messageId,

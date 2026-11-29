@@ -183,6 +183,16 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const isLockedRef = useRef(isLocked);
   const alertsEnabledRef = useRef(alertsEnabled);
+  const localTypingRef = useRef(false);
+  const messagesRef = useRef<ChatMessage[]>([]);
+  const knownEnvelopeIdsRef = useRef<Set<string>>(new Set(initialEnvelopes.map((m) => m.id)));
+  const readReceiptedIdsRef = useRef<Set<string>>(
+    new Set(
+      initialEnvelopes
+        .filter((m) => m.senderClientId === session.clientId && m.receiptStatus === 'read')
+        .map((m) => m.id)
+    )
+  );
 
   const showScreenAlert = useCallback((title: string, detail: string) => {
     if (isLockedRef.current) return;
@@ -212,6 +222,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   useEffect(() => {
     alertsEnabledRef.current = alertsEnabled;
   }, [alertsEnabled]);
+
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
 
   const persistArchive = useCallback(
     (next: Record<string, DeletedArchiveEntry>) => {
@@ -392,13 +406,13 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const markPartnerMessagesAsRead = useCallback(() => {
     if (isLockedRef.current || document.visibilityState !== 'visible') return;
     const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN) return;
-
     const unreadIds = messages
       .filter((m) => !m.isMine && !m.deletedScope && m.receiptStatus !== 'read')
       .map((m) => m.id);
 
-    if (unreadIds.length > 0) {
+    if (unreadIds.length === 0) return;
+
+    if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: 'receipt:read', messageIds: unreadIds }));
     }
   }, [messages]);
@@ -417,19 +431,140 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     };
   }, [markPartnerMessagesAsRead]);
 
-  // Real WebSocket connection + auto-reconnect
+  // Real WebSocket connection with automatic HTTP sync fallback (for serverless hosts like Vercel)
   useEffect(() => {
     let unmounted = false;
+    let pollTimer: ReturnType<typeof setTimeout> | null = null;
+    let usingHttpFallback = false;
+
+    const runHttpSync = async () => {
+      if (unmounted) return;
+      try {
+        const unreadIds =
+          !isLockedRef.current && document.visibilityState === 'visible'
+            ? messagesRef.current
+                .filter((m) => !m.isMine && !m.deletedScope && m.receiptStatus !== 'read')
+                .map((m) => m.id)
+            : [];
+
+        const res = await fetch(`/api/rooms/${session.roomId}/sync`, {
+          method: 'POST',
+          credentials: 'include',
+          cache: 'no-store',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-gate-hash': session.gateHash,
+            'x-client-id': session.clientId,
+          },
+          body: JSON.stringify({
+            isTyping: localTypingRef.current,
+            readMessageIds: unreadIds,
+          }),
+        });
+
+        if (!res.ok) {
+          throw new Error(`Sync failed (${res.status})`);
+        }
+        const data = (await res.json()) as {
+          ok?: boolean;
+          messages?: EncryptedMessageEnvelope[];
+          activeCount?: number;
+          partnerOnline?: boolean;
+          partnerTyping?: boolean;
+        };
+
+        if (unmounted || !data.ok || !Array.isArray(data.messages)) return;
+
+        setConnectionState('connected');
+        setActiveDevices(data.activeCount ?? 1);
+        setPartnerOnline(Boolean(data.partnerOnline));
+        setPartnerTyping(Boolean(data.partnerTyping));
+
+        // Detect newly arrived partner messages & newly blue-ticked outgoing messages
+        let newlyBlueTicked = false;
+        const newlyReceived: EncryptedMessageEnvelope[] = [];
+
+        for (const env of data.messages) {
+          if (!knownEnvelopeIdsRef.current.has(env.id)) {
+            knownEnvelopeIdsRef.current.add(env.id);
+            if (env.senderClientId !== session.clientId && !env.deletedForEveryone) {
+              newlyReceived.push(env);
+            }
+          }
+          if (
+            env.senderClientId === session.clientId &&
+            env.receiptStatus === 'read' &&
+            !readReceiptedIdsRef.current.has(env.id)
+          ) {
+            readReceiptedIdsRef.current.add(env.id);
+            newlyBlueTicked = true;
+          }
+        }
+
+        setRawEnvelopes(data.messages);
+
+        for (const incomingEnv of newlyReceived) {
+          let senderAlias: string | undefined;
+          let isFromMe = incomingEnv.senderClientId === session.clientId;
+          try {
+            const p = await decryptPayload(
+              session.aesKey,
+              incomingEnv.iv,
+              incomingEnv.ciphertext
+            );
+            isFromMe = p.senderClientId === session.clientId;
+            senderAlias = p.senderAlias;
+          } catch {
+            // Ignore
+          }
+          if (!isFromMe) {
+            void triggerUnlockedAlert(incomingEnv.senderClientId, senderAlias);
+          }
+        }
+
+        if (newlyBlueTicked && alertsEnabledRef.current && !isLockedRef.current) {
+          playBlueTickFeedback();
+          showScreenAlert(
+            'Blue Tick · Read by Partner',
+            'Your partner opened and read your encrypted message'
+          );
+          void showBrowserNotificationBar(
+            'Veil · Blue Tick',
+            'Your partner read your encrypted message',
+            'veil-blue-tick'
+          );
+        }
+      } catch {
+        if (!unmounted) {
+          setConnectionState('reconnecting');
+        }
+      } finally {
+        if (!unmounted && usingHttpFallback) {
+          const interval = document.visibilityState === 'visible' ? 2500 : 6000;
+          pollTimer = setTimeout(() => {
+            void runHttpSync();
+          }, interval);
+        }
+      }
+    };
+
+    const startHttpFallback = () => {
+      if (usingHttpFallback || unmounted) return;
+      usingHttpFallback = true;
+      void runHttpSync();
+    };
 
     const connect = () => {
-      if (unmounted) return;
+      if (unmounted || usingHttpFallback) return;
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const wsUrl = `${protocol}//${window.location.host}/ws`;
+      let opened = false;
       const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
 
       ws.onopen = () => {
         if (unmounted) return;
+        opened = true;
         reconnectAttemptRef.current = 0;
         setConnectionState('connected');
         ws.send(
@@ -594,9 +729,14 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
       ws.onclose = () => {
         if (unmounted) return;
-        setConnectionState('reconnecting');
-        const delay = Math.min(8000, 800 * Math.pow(1.6, reconnectAttemptRef.current));
         reconnectAttemptRef.current += 1;
+        // If WebSocket never succeeded (e.g. serverless deployment on Vercel), switch to HTTP sync
+        if (!opened && reconnectAttemptRef.current >= 2) {
+          startHttpFallback();
+          return;
+        }
+        setConnectionState('reconnecting');
+        const delay = Math.min(8000, 800 * Math.pow(1.6, reconnectAttemptRef.current - 1));
         reconnectTimerRef.current = setTimeout(connect, delay);
       };
 
@@ -610,6 +750,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     return () => {
       unmounted = true;
       if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+      if (pollTimer) clearTimeout(pollTimer);
       if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
       if (wsRef.current) {
         wsRef.current.onclose = null;
@@ -622,6 +763,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     session.clientId,
     session.aesKey,
     triggerUnlockedAlert,
+    showScreenAlert,
   ]);
 
   useEffect(() => {
@@ -745,6 +887,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   };
 
   const emitTyping = (isTyping: boolean) => {
+    localTypingRef.current = isTyping;
     const ws = wsRef.current;
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
     const now = Date.now();
@@ -982,10 +1125,14 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     setRawEnvelopes([]);
     persistArchive({});
     setConfirmClearAll(false);
-    await fetch(`/api/rooms/${session.roomId}/messages`, {
-      method: 'DELETE',
-      headers: { 'x-gate-hash': session.gateHash },
-    });
+    try {
+      await fetch(`/api/rooms/${session.roomId}/messages`, {
+        method: 'DELETE',
+        headers: { 'x-gate-hash': session.gateHash },
+      });
+    } catch {
+      // Ignore
+    }
   };
 
   const handleSelectImageOrVideoFile = async (file: File) => {
